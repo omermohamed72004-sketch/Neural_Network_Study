@@ -1,0 +1,86 @@
+# Phase 1 Configuration: VitalDB Metadata Audit & 20-Case Pilot Cache
+# NOTE: Do NOT hardcode unverified VitalDB drug/NIBP track names here.
+# Track discovery runs dynamically against VitalDB's /trks index (cached in data/meta/trks.csv).
+
+vitaldb_urls:
+  cases: "https://api.vitaldb.net/cases"
+  trks: "https://api.vitaldb.net/trks"
+
+paths:
+  meta_dir: "data/meta"
+  cases_csv: "data/meta/cases.csv"
+  trks_csv: "data/meta/trks.csv"
+  pilot_shards_dir: "data/pilot_shards"
+  audit_json: "artifacts/phase1_audit.json"
+  pilot_report_json: "artifacts/pilot_cache_report.json"
+  pilot_plots_dir: "artifacts/pilot_plots"
+
+tracks:
+  core:
+    ecg: "SNUADC/ECG_II"
+    pleth: "SNUADC/PLETH"
+    art: "SNUADC/ART"
+  nibp_prefix: "Solar8000/NIBP_"
+  # Case-insensitive substrings searched against tname during metadata audit
+  audit_drug_keywords:
+    - "NEPI"
+    - "PHEN"
+    - "EPI"
+    - "VASO"
+    - "DOPA"
+    - "DOBU"
+    - "PPF"
+    - "RFTN"
+    - "Orchestra/"
+    - "Fresenius/"
+  # Vasoactive/vasopressor subset used for vasopressor-positive cohort counts & control exclusion
+  vasopressor_keywords:
+    - "NEPI"
+    - "PHEN"
+    - "EPI"
+    - "VASO"
+    - "DOPA"
+    - "DOBU"
+  anaesthetic_keywords:
+    - "PPF"
+    - "RFTN"
+  pump_prefix_keywords:
+    - "Orchestra/"
+    - "Fresenius/"
+  # Pilot vasopressor arm targets norepinephrine or phenylephrine infusions
+  pilot_vasopressor_keywords:
+    - "NEPI"
+    - "PHEN"
+  # Strict infusion rate gating: only tracks matching these keywords (and excluding _VOL/_CONC)
+  # are evaluated for active infusion duration.
+  infusion_rate_preferred_keywords:
+    - "RATE"
+  # Optional explicit track lists discovered from artifacts/phase1_audit.json.
+  # Leave null to auto-discover directly from data/meta/trks.csv.
+  explicit_pilot_vaso_tracks: null
+  explicit_all_vaso_tracks: null
+  explicit_nibp_tracks: null
+
+signal:
+  native_fs_hz: 500
+  target_fs_hz: 125
+  lowrate_fs_hz: 1
+  # Anti-aliased downsampling method: "butter_sosfiltfilt" or "resample_poly"
+  antialias_method: "butter_sosfiltfilt"
+  butter_order: 8
+  butter_cutoff_hz: 50.0
+
+pilot:
+  seed: 42
+  n_vasopressor_cases: 10
+  n_control_cases: 10
+  min_vasopressor_active_seconds: 300
+  min_vasopressor_threshold: 0.0
+  max_drug_ffill_gap_sec: 10
+  min_valid_core_waveform_seconds: 60
+  # Bounds used ONLY for optional physiological ART MAP summary percentiles (raw waveforms untouched)
+  art_physiological_min_mmhg: 20.0
+  art_physiological_max_mmhg: 250.0
+  n_diagnostic_plots_vaso: 2
+  n_diagnostic_plots_control: 2
+  zoom_window_seconds: 30

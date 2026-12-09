@@ -1,0 +1,9 @@
+# Python / Virtualenvs
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local VitalDB caches and pilot shards (generated on run)
+data/
+artifacts/
