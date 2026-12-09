@@ -1,0 +1,114 @@
+# Phase 3 Configuration: PyTorch In-RAM Dataset, Compact FiLM-ResNet,
+# Heteroscedastic Beta-NLL Training & Nested 5-Fold OOF Evaluation
+
+paths:
+  processed_dir: "data/processed"
+  artifacts_dir: "artifacts"
+  checkpoints_dir: "artifacts/checkpoints"
+  oof_dir: "artifacts/oof"
+  train_logs_dir: "artifacts/train_logs"
+
+features:
+  # Sensor-only context (used by vanilla_sensor; strictly zero drug features)
+  sensor_features:
+    - "ppg_amp"
+    - "ppg_amp_ratio"
+    - "time_since_cal_sec"
+
+  # Vasopressor & anaesthetic drug context (added for film_vaso and tabular_drug_only)
+  drug_features:
+    - "nepi_rate_10s"
+    - "nepi_rate_5m"
+    - "nepi_rate_15m"
+    - "phen_rate_10s"
+    - "phen_rate_5m"
+    - "phen_rate_15m"
+    - "dopa_rate_10s"
+    - "dopa_rate_5m"
+    - "dopa_rate_15m"
+    - "epi_rate_10s"
+    - "epi_rate_5m"
+    - "epi_rate_15m"
+    - "vaso_rate_10s"
+    - "vaso_rate_5m"
+    - "vaso_rate_15m"
+    - "dobu_rate_10s"
+    - "dobu_rate_5m"
+    - "dobu_rate_15m"
+    - "vaso_active"
+    - "ppf20_ce_10s"
+    - "rftn_ce_10s"
+
+  # Non-negative skewed features receiving log1p before z-score standardization
+  log1p_features:
+    - "nepi_rate_10s"
+    - "nepi_rate_5m"
+    - "nepi_rate_15m"
+    - "phen_rate_10s"
+    - "phen_rate_5m"
+    - "phen_rate_15m"
+    - "dopa_rate_10s"
+    - "dopa_rate_5m"
+    - "dopa_rate_15m"
+    - "epi_rate_10s"
+    - "epi_rate_5m"
+    - "epi_rate_15m"
+    - "vaso_rate_10s"
+    - "vaso_rate_5m"
+    - "vaso_rate_15m"
+    - "dobu_rate_10s"
+    - "dobu_rate_5m"
+    - "dobu_rate_15m"
+    - "ppf20_ce_10s"
+    - "rftn_ce_10s"
+    - "ppg_amp"
+    - "time_since_cal_sec"
+
+  scale_clip_min: -10.0
+  scale_clip_max: 10.0
+
+targets:
+  - "delta_map"
+  - "delta_sbp"
+  - "delta_dbp"
+
+model:
+  log_var_min: -4.0
+  log_var_max: 7.5
+  resnet:
+    stem_channels: 32
+    stage_channels: [32, 64, 96, 128]
+    stage_kernels: [7, 7, 5, 5]
+    dropout: 0.1
+    head_hidden: 128
+    head_dropout: 0.2
+    film_hidden: 64
+    fusion_mode: "film"   # "film" or "concat" for late-fusion ablation
+  mlp:
+    hidden_dims: [128, 128, 64]
+    dropout: 0.2
+
+augmentation:
+  ecg_flip_prob: 0.5
+  noise_std: 0.02
+  scale_min: 0.9
+  scale_max: 1.1
+
+training:
+  batch_size: 512
+  eval_batch_size: 1024
+  epochs: 30
+  early_stopping_patience: 6
+  lr: 1.0e-3
+  weight_decay: 1.0e-4
+  grad_clip_norm: 1.0
+  beta_nll: 0.5
+  seed: 42
+  num_workers: 2
+  pin_memory: true
+  use_amp: true
+
+evaluation:
+  large_error_threshold_mmhg: 10.0
+  selective_coverage: 0.80
+  hypotensive_map_threshold_mmhg: 65.0
