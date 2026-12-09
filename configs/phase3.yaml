@@ -1,5 +1,5 @@
-# Phase 3 Configuration: PyTorch In-RAM Dataset, Compact FiLM-ResNet,
-# Heteroscedastic Beta-NLL Training & Nested 5-Fold OOF Evaluation
+# Phase 3 v2 Configuration: Calibration-Paired Siamese FiLM-ResNet (GroupNorm),
+# Fast Single-File RAM Cache, Per-Case Balanced Sampling & Two-Stage Beta-NLL Training
 
 paths:
   processed_dir: "data/processed"
@@ -7,13 +7,17 @@ paths:
   checkpoints_dir: "artifacts/checkpoints"
   oof_dir: "artifacts/oof"
   train_logs_dir: "artifacts/train_logs"
+  ram_cache_filename: "ram_cache_v2.npz"
 
 features:
-  # Sensor-only context (used by vanilla_sensor; strictly zero drug features)
+  # Sensor + calibration baseline BP_0 (used by vanilla_sensor; strictly zero drug features)
   sensor_features:
     - "ppg_amp"
     - "ppg_amp_ratio"
     - "time_since_cal_sec"
+    - "cal_map_0"
+    - "cal_sbp_0"
+    - "cal_dbp_0"
 
   # Vasopressor & anaesthetic drug context (added for film_vaso and tabular_drug_only)
   drug_features:
@@ -66,6 +70,7 @@ features:
 
   scale_clip_min: -10.0
   scale_clip_max: 10.0
+  n_cal_windows: 3
 
 targets:
   - "delta_map"
@@ -79,30 +84,38 @@ model:
     stem_channels: 32
     stage_channels: [32, 64, 96, 128]
     stage_kernels: [7, 7, 5, 5]
-    dropout: 0.1
+    gn_groups: 8
+    dropout: 0.25
     head_hidden: 128
-    head_dropout: 0.2
+    head_dropout: 0.35
     film_hidden: 64
-    fusion_mode: "film"   # "film" or "concat" for late-fusion ablation
+    fusion_mode: "film"   # "film" or "concat" (exact same head skip, FiLM conv mod disabled)
   mlp:
     hidden_dims: [128, 128, 64]
-    dropout: 0.2
+    dropout: 0.25
 
 augmentation:
-  ecg_flip_prob: 0.5
+  crop_samples: 1000      # 8s crop at 125 Hz (synchronous across ECG & PPG)
+  ecg_flip_prob: 0.5      # Applied consistently to both wf_t[0] and wf_0[0]
   noise_std: 0.02
   scale_min: 0.9
   scale_max: 1.1
 
 training:
-  batch_size: 512
-  eval_batch_size: 1024
-  epochs: 30
-  early_stopping_patience: 6
-  lr: 1.0e-3
-  weight_decay: 1.0e-4
+  batch_size: 256
+  eval_batch_size: 512
+  epochs: 40
+  warmup_mae_epochs: 5
+  warmup_smooth_l1_beta: 2.0
+  warmup_log_var_anchor: 2.0
+  warmup_log_var_weight: 0.01
+  early_stopping_patience: 10
+  max_windows_per_case_per_epoch: 64
+  lr: 3.0e-4
+  weight_decay: 1.0e-2
   grad_clip_norm: 1.0
   beta_nll: 0.5
+  target_weights: [2.0, 1.0, 1.0]  # Normalized to mean 1.0 inside both warmup and beta-NLL losses
   seed: 42
   num_workers: 2
   pin_memory: true

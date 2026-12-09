@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Phase 3 — Script 05: Nested 5-Fold PyTorch Training & Out-Of-Fold Evaluation CLI.
+"""Phase 3 v2 — Script 05: Calibration-Paired Siamese Nested 5-Fold Training & OOF Export.
 
 Supports models:
   - zero_drift        (analytic baseline: pred=0, sigma=0, no GPU training)
-  - tabular_drug_only (TabularContextMLP on sensor + drug context)
-  - vanilla_sensor    (ResNet1DFiLM on [ECG, PPG] + sensor features ONLY; zero drug leakage)
-  - film_vaso         (ResNet1DFiLM on [ECG, PPG] + sensor + drug features)
-  - all               (runs all 4 models sequentially)
+  - tabular_drug_only (TabularContextMLP on paired [ctx_t, ctx_t - ctx_0])
+  - vanilla_sensor    (Siamese ResNet1DFiLM on [ECG, PPG] + sensor & BP_0 ONLY; zero drug leakage)
+  - film_vaso         (Siamese ResNet1DFiLM on [ECG, PPG] + sensor + BP_0 + drug features)
+  - all               (runs all 4 models sequentially from a single RAM load)
 
 Nested 5-fold CV protocol for outer test_fold = k:
   - val_fold = (k + 1) % 5  (strictly for early stopping & checkpoint selection)
   - train_folds = remaining 3 folds (ContextScaler fit strictly on train_idx only)
   - Hard assertion of zero subjectid overlap across train, val, and test
+  - PerCaseBalancedSampler caps training windows per case per epoch (default 64)
+  - Two-stage loss: Smooth-L1 + log_var anchor during warmup epochs, then beta-NLL
+  - Selects best checkpoint by case-macro val_map_mae strictly after warmup epochs
   - Best checkpoint evaluated ONCE on untouched test_fold = k
 """
 
@@ -34,8 +37,18 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.dataset import ContextScaler, VitalWindowDataset, load_processed_dataset_to_ram
-from src.losses import beta_nll_loss, compute_clinical_metrics
+from src.dataset import (
+    ContextScaler,
+    PerCaseBalancedSampler,
+    VitalWindowDataset,
+    load_processed_dataset_to_ram,
+)
+from src.losses import (
+    beta_nll_loss,
+    compute_case_macro_map_mae,
+    compute_clinical_metrics,
+    warmup_mae_loss,
+)
 from src.models import build_model, count_trainable_parameters
 from src.vitaldb_utils import load_config
 
@@ -137,12 +150,38 @@ def get_selected_features_for_model(
 def _forward_model(
     model: torch.nn.Module,
     model_name: str,
-    wf: torch.Tensor,
-    ctx: torch.Tensor,
+    wf_t: torch.Tensor,
+    wf_0: torch.Tensor,
+    ctx_t: torch.Tensor,
+    ctx_0: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if model_name == "tabular_drug_only":
-        return model(ctx)
-    return model(wf, ctx)
+        return model(ctx_t, ctx_0)
+    return model(wf_t, wf_0, ctx_t, ctx_0)
+
+
+def _compute_stage_loss(
+    mu: torch.Tensor,
+    log_var: torch.Tensor,
+    target: torch.Tensor,
+    is_warmup: bool,
+    beta_nll: float,
+    target_weights: Sequence[float] | None,
+    smooth_l1_beta: float,
+    log_var_anchor: float,
+    log_var_weight: float,
+) -> torch.Tensor:
+    if is_warmup:
+        return warmup_mae_loss(
+            mu,
+            log_var,
+            target,
+            smooth_l1_beta=smooth_l1_beta,
+            log_var_anchor=log_var_anchor,
+            log_var_weight=log_var_weight,
+            target_weights=target_weights,
+        )
+    return beta_nll_loss(mu, log_var, target, beta=beta_nll, target_weights=target_weights)
 
 
 @torch.no_grad()
@@ -153,7 +192,12 @@ def predict_loader(
     device: torch.device,
     amp_dtype: torch.dtype,
     amp_enabled: bool,
+    is_warmup: bool,
     beta_nll: float,
+    target_weights: Sequence[float] | None,
+    smooth_l1_beta: float = 2.0,
+    log_var_anchor: float = 2.0,
+    log_var_weight: float = 0.01,
 ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
     """Evaluate model on a DataLoader and return (mean_loss, mu, sigma, targets)."""
     model.eval()
@@ -161,23 +205,34 @@ def predict_loader(
     total_n = 0
     mus, sigmas, tgts = [], [], []
 
-    for wf, ctx, tgt in loader:
-        ctx = ctx.to(device, non_blocking=True)
+    for wf_t, wf_0, ctx_t, ctx_0, tgt in loader:
+        ctx_t = ctx_t.to(device, non_blocking=True)
+        ctx_0 = ctx_0.to(device, non_blocking=True)
         tgt = tgt.to(device, non_blocking=True)
-        wf = wf.to(device, non_blocking=True) if model_name != "tabular_drug_only" else wf
+        if model_name != "tabular_drug_only":
+            wf_t = wf_t.to(device, non_blocking=True)
+            wf_0 = wf_0.to(device, non_blocking=True)
 
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
-            mu, log_var = _forward_model(model, model_name, wf, ctx)
-            loss = beta_nll_loss(mu, log_var, tgt, beta=beta_nll)
+            mu, log_var = _forward_model(model, model_name, wf_t, wf_0, ctx_t, ctx_0)
+            loss = _compute_stage_loss(
+                mu=mu,
+                log_var=log_var,
+                target=tgt,
+                is_warmup=is_warmup,
+                beta_nll=beta_nll,
+                target_weights=target_weights,
+                smooth_l1_beta=smooth_l1_beta,
+                log_var_anchor=log_var_anchor,
+                log_var_weight=log_var_weight,
+            )
 
         bs = int(tgt.shape[0])
         total_loss += float(loss.item()) * bs
         total_n += bs
 
-        mu_f = mu.float().cpu().numpy()
-        sigma_f = torch.exp(0.5 * log_var.float()).cpu().numpy()
-        mus.append(mu_f)
-        sigmas.append(sigma_f)
+        mus.append(mu.float().cpu().numpy())
+        sigmas.append(torch.exp(0.5 * log_var.float()).cpu().numpy())
         tgts.append(tgt.float().cpu().numpy())
 
     mean_loss = total_loss / max(1, total_n)
@@ -229,6 +284,7 @@ def train_and_evaluate_fold(
     artifacts_dir: Path,
     epochs_override: int | None = None,
     batch_size_override: int | None = None,
+    warmup_epochs_override: int | None = None,
     fusion_mode_override: str | None = None,
 ) -> dict[str, Any]:
     """Run one outer fold of strict nested 5-fold CV for a given model."""
@@ -279,6 +335,7 @@ def train_and_evaluate_fold(
             "train_folds": train_folds,
             "trainable_params": 0,
             "best_epoch": 0,
+            "best_val_case_map_mae": None,
             "best_val_map_mae": None,
             "n_train_windows": int(train_idx.size),
             "n_val_windows": int(val_idx.size),
@@ -289,7 +346,11 @@ def train_and_evaluate_fold(
         with log_path.open("w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
         map_mae = test_metrics["overall"]["map"]["window_level"]["mae"]
-        print(f"[{model_name} | fold {test_fold}] Test MAP MAE = {map_mae:.3f} mmHg -> {oof_path.name}")
+        macro_mae = test_metrics["overall"]["map"]["case_macro"]["mae"]
+        print(
+            f"[{model_name} | fold {test_fold}] Test MAP MAE={map_mae:.3f} mmHg "
+            f"(case-macro={macro_mae:.3f}) -> {oof_path.name}"
+        )
         return payload
 
     # PyTorch model training
@@ -308,17 +369,25 @@ def train_and_evaluate_fold(
         clip_min=float(feat_cfg.get("scale_clip_min", -10.0)),
         clip_max=float(feat_cfg.get("scale_clip_max", 10.0)),
     )
-    # Fit strictly on train_idx ONLY!
+    # Fit strictly on train_idx ONLY, then transform both window features and cal_features
     scaler.fit(ram_data["features"], train_indices=train_idx)
     scaled_context = scaler.transform(ram_data["features"])
+    scaled_cal_context = scaler.transform(ram_data["cal_features"])
 
     wf_ref = None if model_name == "tabular_drug_only" else ram_data["waveforms"]
+    cal_wf_ref = None if model_name == "tabular_drug_only" else ram_data["cal_waveforms"]
+    crop_samples = int(aug_cfg.get("crop_samples", 1000))
+
     train_ds = VitalWindowDataset(
         waveforms=wf_ref,
+        cal_waveforms=cal_wf_ref,
         context_features=scaled_context,
+        cal_context_features=scaled_cal_context,
         targets=ram_data["targets"],
+        case_local_idx=ram_data["case_local_idx"],
         indices=train_idx,
         augment=True,
+        crop_samples=crop_samples,
         ecg_flip_prob=float(aug_cfg.get("ecg_flip_prob", 0.5)),
         noise_std=float(aug_cfg.get("noise_std", 0.02)),
         scale_min=float(aug_cfg.get("scale_min", 0.9)),
@@ -326,28 +395,43 @@ def train_and_evaluate_fold(
     )
     val_ds = VitalWindowDataset(
         waveforms=wf_ref,
+        cal_waveforms=cal_wf_ref,
         context_features=scaled_context,
+        cal_context_features=scaled_cal_context,
         targets=ram_data["targets"],
+        case_local_idx=ram_data["case_local_idx"],
         indices=val_idx,
         augment=False,
+        crop_samples=crop_samples,
     )
     test_ds = VitalWindowDataset(
         waveforms=wf_ref,
+        cal_waveforms=cal_wf_ref,
         context_features=scaled_context,
+        cal_context_features=scaled_cal_context,
         targets=ram_data["targets"],
+        case_local_idx=ram_data["case_local_idx"],
         indices=test_idx,
         augment=False,
+        crop_samples=crop_samples,
     )
 
     batch_size = int(batch_size_override or train_cfg["batch_size"])
-    eval_batch_size = int(batch_size_override or train_cfg.get("eval_batch_size", 1024))
+    eval_batch_size = int(batch_size_override or train_cfg.get("eval_batch_size", 512))
     num_workers = int(train_cfg.get("num_workers", 2)) if device.type == "cuda" else 0
     pin_memory = bool(train_cfg.get("pin_memory", True)) and device.type == "cuda"
+    max_per_case = int(train_cfg.get("max_windows_per_case_per_epoch", 64))
+
+    train_sampler = PerCaseBalancedSampler(
+        caseids=ram_data["caseid"][train_idx],
+        max_windows_per_case=max_per_case,
+        seed=seed,
+    )
 
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
-        shuffle=True,
+        sampler=train_sampler,
         num_workers=num_workers,
         pin_memory=pin_memory,
         drop_last=False,
@@ -377,17 +461,31 @@ def train_and_evaluate_fold(
     n_params = count_trainable_parameters(model)
 
     epochs = int(epochs_override or train_cfg["epochs"])
+    warmup_epochs = int(
+        warmup_epochs_override
+        if warmup_epochs_override is not None
+        else train_cfg.get("warmup_mae_epochs", 5)
+    )
     patience = int(train_cfg["early_stopping_patience"])
     lr = float(train_cfg["lr"])
     weight_decay = float(train_cfg["weight_decay"])
     grad_clip_norm = float(train_cfg["grad_clip_norm"])
     beta_nll = float(train_cfg["beta_nll"])
+    target_weights = train_cfg.get("target_weights", [2.0, 1.0, 1.0])
+    smooth_l1_beta = float(train_cfg.get("warmup_smooth_l1_beta", 2.0))
+    log_var_anchor = float(train_cfg.get("warmup_log_var_anchor", 2.0))
+    log_var_weight = float(train_cfg.get("warmup_log_var_weight", 0.01))
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
     grad_scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler)
 
     ckpt_path = checkpoints_dir / f"{model_name}_fold{test_fold}.pt"
+    val_caseids = ram_data["caseid"][val_idx]
+
+    # Checkpoint selection strictly after warmup unless total epochs <= warmup_epochs
+    post_warmup_only = epochs > warmup_epochs
+    best_val_case_map_mae = float("inf")
     best_val_map_mae = float("inf")
     best_epoch = 0
     epochs_no_improve = 0
@@ -395,24 +493,40 @@ def train_and_evaluate_fold(
 
     print(
         f"\nTraining [{model_name} | fold {test_fold}] on {device} (amp={amp_dtype}) | "
-        f"train={train_idx.size:,}, val={val_idx.size:,}, test={test_idx.size:,} windows"
+        f"train_epoch_samples={len(train_sampler):,} (from {train_idx.size:,}), "
+        f"val={val_idx.size:,}, test={test_idx.size:,} | warmup={warmup_epochs}ep"
     )
 
     for epoch in range(1, epochs + 1):
         t0 = time.perf_counter()
+        is_warmup = epoch <= warmup_epochs
+        train_sampler.set_epoch(epoch)
         model.train()
         running_loss = 0.0
         running_n = 0
 
-        for wf, ctx, tgt in train_loader:
-            ctx = ctx.to(device, non_blocking=True)
+        for wf_t, wf_0, ctx_t, ctx_0, tgt in train_loader:
+            ctx_t = ctx_t.to(device, non_blocking=True)
+            ctx_0 = ctx_0.to(device, non_blocking=True)
             tgt = tgt.to(device, non_blocking=True)
-            wf = wf.to(device, non_blocking=True) if model_name != "tabular_drug_only" else wf
+            if model_name != "tabular_drug_only":
+                wf_t = wf_t.to(device, non_blocking=True)
+                wf_0 = wf_0.to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
-                mu, log_var = _forward_model(model, model_name, wf, ctx)
-                loss = beta_nll_loss(mu, log_var, tgt, beta=beta_nll)
+                mu, log_var = _forward_model(model, model_name, wf_t, wf_0, ctx_t, ctx_0)
+                loss = _compute_stage_loss(
+                    mu=mu,
+                    log_var=log_var,
+                    target=tgt,
+                    is_warmup=is_warmup,
+                    beta_nll=beta_nll,
+                    target_weights=target_weights,
+                    smooth_l1_beta=smooth_l1_beta,
+                    log_var_anchor=log_var_anchor,
+                    log_var_weight=log_var_weight,
+                )
 
             if use_grad_scaler:
                 grad_scaler.scale(loss).backward()
@@ -440,57 +554,71 @@ def train_and_evaluate_fold(
             device=device,
             amp_dtype=amp_dtype,
             amp_enabled=amp_enabled,
+            is_warmup=is_warmup,
             beta_nll=beta_nll,
+            target_weights=target_weights,
+            smooth_l1_beta=smooth_l1_beta,
+            log_var_anchor=log_var_anchor,
+            log_var_weight=log_var_weight,
         )
         val_map_mae = float(np.mean(np.abs(val_mu[:, 0] - val_tgt[:, 0])))
+        val_case_map_mae = compute_case_macro_map_mae(val_tgt[:, 0], val_mu[:, 0], val_caseids)
         elapsed = time.perf_counter() - t0
+        stage_tag = "warmup" if is_warmup else "beta-nll"
 
         history.append(
             {
                 "epoch": epoch,
+                "stage": stage_tag,
                 "train_loss": round(train_loss, 5),
                 "val_loss": round(val_loss, 5),
                 "val_map_mae": round(val_map_mae, 4),
+                "val_case_map_mae": round(val_case_map_mae, 4),
                 "lr": current_lr,
                 "epoch_sec": round(elapsed, 2),
             }
         )
         print(
-            f"  Epoch {epoch:02d}/{epochs:02d} | train_loss={train_loss:.4f} | "
-            f"val_loss={val_loss:.4f} | val_MAP_MAE={val_map_mae:.3f} mmHg | "
-            f"lr={current_lr:.2e} | {elapsed:.1f}s"
+            f"  Epoch {epoch:02d}/{epochs:02d} [{stage_tag:<8}] | train_loss={train_loss:.4f} | "
+            f"val_loss={val_loss:.4f} | val_case_MAE={val_case_map_mae:.3f} "
+            f"(win_MAE={val_map_mae:.3f}) | lr={current_lr:.2e} | {elapsed:.1f}s"
         )
 
-        if val_map_mae < best_val_map_mae:
-            best_val_map_mae = val_map_mae
-            best_epoch = epoch
-            epochs_no_improve = 0
-            torch.save(
-                {
-                    "model_name": model_name,
-                    "fusion_mode": fusion_mode_override
-                    or config["model"]["resnet"].get("fusion_mode", "film"),
-                    "model_state_dict": model.state_dict(),
-                    "selected_features": selected_features,
-                    "scaler_state": scaler.to_dict(),
-                    "config": dict(config),
-                    "test_fold": int(test_fold),
-                    "val_fold": int(val_fold),
-                    "train_folds": train_folds,
-                    "best_epoch": best_epoch,
-                    "best_val_map_mae": best_val_map_mae,
-                    "trainable_params": n_params,
-                },
-                ckpt_path,
-            )
-        else:
-            epochs_no_improve += 1
-            if epochs_no_improve >= patience:
-                print(
-                    f"  Early stopping at epoch {epoch} "
-                    f"(best epoch {best_epoch}, val_MAP_MAE={best_val_map_mae:.3f} mmHg)"
+        # Evaluate checkpoint selection & early stopping strictly post-warmup (unless epochs <= warmup)
+        eligible_for_ckpt = (not post_warmup_only) or (not is_warmup)
+        if eligible_for_ckpt:
+            if val_case_map_mae < best_val_case_map_mae:
+                best_val_case_map_mae = val_case_map_mae
+                best_val_map_mae = val_map_mae
+                best_epoch = epoch
+                epochs_no_improve = 0
+                torch.save(
+                    {
+                        "model_name": model_name,
+                        "fusion_mode": fusion_mode_override
+                        or config["model"]["resnet"].get("fusion_mode", "film"),
+                        "model_state_dict": model.state_dict(),
+                        "selected_features": selected_features,
+                        "scaler_state": scaler.to_dict(),
+                        "config": dict(config),
+                        "test_fold": int(test_fold),
+                        "val_fold": int(val_fold),
+                        "train_folds": train_folds,
+                        "best_epoch": best_epoch,
+                        "best_val_case_map_mae": best_val_case_map_mae,
+                        "best_val_map_mae": best_val_map_mae,
+                        "trainable_params": n_params,
+                    },
+                    ckpt_path,
                 )
-                break
+            else:
+                epochs_no_improve += 1
+                if not is_warmup and epochs_no_improve >= patience:
+                    print(
+                        f"  Early stopping at epoch {epoch} "
+                        f"(best epoch {best_epoch}, val_case_MAP_MAE={best_val_case_map_mae:.3f} mmHg)"
+                    )
+                    break
 
     # Evaluate best checkpoint ONCE on untouched test_fold = k
     best_ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
@@ -503,7 +631,9 @@ def train_and_evaluate_fold(
         device=device,
         amp_dtype=amp_dtype,
         amp_enabled=amp_enabled,
+        is_warmup=False,
         beta_nll=beta_nll,
+        target_weights=target_weights,
     )
     test_metrics = compute_clinical_metrics(
         y_true=y_test,
@@ -528,10 +658,14 @@ def train_and_evaluate_fold(
         "trainable_params": n_params,
         "device": str(device),
         "amp_dtype": str(amp_dtype),
+        "warmup_mae_epochs": warmup_epochs,
+        "target_weights": list(target_weights) if target_weights is not None else None,
         "best_epoch": best_epoch,
+        "best_val_case_map_mae": round(best_val_case_map_mae, 4),
         "best_val_map_mae": round(best_val_map_mae, 4),
         "test_loss": round(test_loss, 5),
         "n_train_windows": int(train_idx.size),
+        "n_train_epoch_samples": int(len(train_sampler)),
         "n_val_windows": int(val_idx.size),
         "n_test_windows": int(test_idx.size),
         "checkpoint_path": str(ckpt_path.as_posix()),
@@ -554,7 +688,7 @@ def train_and_evaluate_fold(
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Phase 3 nested 5-fold training and OOF prediction export."
+        description="Phase 3 v2 calibration-paired nested 5-fold training and OOF export."
     )
     parser.add_argument(
         "--config",
@@ -581,6 +715,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=int,
         default=None,
         help="Optional override for number of training epochs.",
+    )
+    parser.add_argument(
+        "--warmup-epochs",
+        type=int,
+        default=None,
+        help="Optional override for warmup_mae_epochs.",
     )
     parser.add_argument(
         "--batch-size",
@@ -625,13 +765,21 @@ def main(argv: Sequence[str] | None = None) -> None:
         else REPO_ROOT / config["paths"]["artifacts_dir"]
     )
 
-    print(f"Loading processed dataset from {processed_dir} into RAM ...")
+    n_cal = int(config["features"].get("n_cal_windows", 3))
+    cache_filename = str(config["paths"].get("ram_cache_filename", "ram_cache_v2.npz"))
+
+    print(f"Loading Phase 3 v2 calibration-paired dataset from {processed_dir} into RAM ...")
     t0 = time.perf_counter()
-    ram_data = load_processed_dataset_to_ram(processed_dir)
-    wf_gb = ram_data["waveforms"].nbytes / (1024 ** 3)
+    ram_data = load_processed_dataset_to_ram(
+        processed_dir,
+        n_cal=n_cal,
+        cache_filename=cache_filename,
+        use_cache=True,
+    )
+    wf_gb = (ram_data["waveforms"].nbytes + ram_data["cal_waveforms"].nbytes) / (1024 ** 3)
     print(
-        f"Loaded {ram_data['waveforms'].shape[0]:,} windows "
-        f"({len(np.unique(ram_data['caseid']))} cases, {len(np.unique(ram_data['subjectid']))} subjects) "
+        f"Loaded {ram_data['waveforms'].shape[0]:,} post-cal windows "
+        f"({ram_data['cal_waveforms'].shape[0]} cases, {len(np.unique(ram_data['subjectid']))} subjects) "
         f"in {time.perf_counter() - t0:.1f}s | waveforms RAM={wf_gb:.2f} GB ({ram_data['waveforms'].dtype})"
     )
 
@@ -648,6 +796,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 artifacts_dir=artifacts_dir,
                 epochs_override=args.epochs,
                 batch_size_override=args.batch_size,
+                warmup_epochs_override=args.warmup_epochs,
                 fusion_mode_override=args.fusion_mode,
             )
 

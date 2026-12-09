@@ -1,14 +1,64 @@
-"""Phase 3 Heteroscedastic Beta-NLL Loss and Clinical / Uncertainty Evaluation Metrics."""
+"""Phase 3 v2 Two-Stage Losses (Warmup Smooth-L1 + Heteroscedastic Beta-NLL) and
+Clinical / Uncertainty Evaluation Metrics.
+"""
 
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from scipy.stats import spearmanr
 from sklearn.metrics import roc_auc_score
+
+
+def _prepare_target_weights(
+    target_weights: Sequence[float] | torch.Tensor | None,
+    n_targets: int,
+    device: torch.device,
+) -> torch.Tensor | None:
+    """Normalize target weights so their mean equals 1.0."""
+    if target_weights is None:
+        return None
+    w = (
+        target_weights.detach().to(device=device, dtype=torch.float32)
+        if isinstance(target_weights, torch.Tensor)
+        else torch.tensor(list(target_weights), device=device, dtype=torch.float32)
+    )
+    if w.numel() != n_targets:
+        raise ValueError(f"Expected {n_targets} target weights, got {w.numel()}.")
+    w_mean = w.mean()
+    if float(w_mean.item()) <= 0.0:
+        raise ValueError("target_weights must have positive mean.")
+    return (w / w_mean).view(1, n_targets)
+
+
+def warmup_mae_loss(
+    mu: torch.Tensor,
+    log_var: torch.Tensor,
+    target: torch.Tensor,
+    smooth_l1_beta: float = 2.0,
+    log_var_anchor: float = 2.0,
+    log_var_weight: float = 0.01,
+    target_weights: Sequence[float] | torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Stage-1 warmup loss: target-weighted Smooth-L1 on mu + gentle log_var anchor.
+
+    Allows `mu` to converge cleanly before heteroscedastic variance weighting activates.
+    """
+    mu_f = mu.float()
+    lv_f = log_var.float()
+    tgt_f = target.float()
+
+    elem = F.smooth_l1_loss(mu_f, tgt_f, beta=float(smooth_l1_beta), reduction="none")
+    w = _prepare_target_weights(target_weights, elem.shape[-1], elem.device)
+    if w is not None:
+        elem = elem * w
+
+    anchor_pen = float(log_var_weight) * (lv_f - float(log_var_anchor)).pow(2).mean()
+    return elem.mean() + anchor_pen
 
 
 def beta_nll_loss(
@@ -16,13 +66,14 @@ def beta_nll_loss(
     log_var: torch.Tensor,
     target: torch.Tensor,
     beta: float = 0.5,
+    target_weights: Sequence[float] | torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Heteroscedastic beta-NLL loss (Seitzer et al., ICLR 2022).
+    """Heteroscedastic beta-NLL loss (Seitzer et al., ICLR 2022) with optional target weights.
 
     Computes in float32 for numerical stability under mixed-precision training:
       var = exp(log_var)
       nll = 0.5 * (log_var + (target - mu)^2 / var)
-      loss = mean(var.detach()^beta * nll)
+      loss = mean(w * var.detach()^beta * nll)
     """
     mu_f = mu.float()
     log_var_f = log_var.float()
@@ -30,11 +81,27 @@ def beta_nll_loss(
 
     var = torch.exp(log_var_f)
     nll = 0.5 * (log_var_f + ((target_f - mu_f) ** 2) / var)
-    if beta > 0.0:
-        loss = nll * (var.detach() ** float(beta))
-    else:
-        loss = nll
-    return loss.mean()
+    elem = nll * (var.detach() ** float(beta)) if beta > 0.0 else nll
+
+    w = _prepare_target_weights(target_weights, elem.shape[-1], elem.device)
+    if w is not None:
+        elem = elem * w
+    return elem.mean()
+
+
+def compute_case_macro_map_mae(
+    y_true_map: np.ndarray,
+    mu_pred_map: np.ndarray,
+    caseids: np.ndarray,
+) -> float:
+    """Compute case-macro-averaged MAP MAE across unique caseids."""
+    err = np.abs(np.asarray(mu_pred_map, dtype=np.float64) - np.asarray(y_true_map, dtype=np.float64))
+    cids = np.asarray(caseids)
+    unique_cids = np.unique(cids)
+    if unique_cids.size == 0:
+        return float("nan")
+    case_maes = [float(np.mean(err[cids == cid])) for cid in unique_cids]
+    return float(np.mean(case_maes))
 
 
 def _error_summary(err: np.ndarray) -> dict[str, float | int | None]:

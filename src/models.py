@@ -1,15 +1,21 @@
-"""Phase 3 Compact, Regularized PyTorch Architectures for Heteroscedastic BP Tracking.
+"""Phase 3 v2 Calibration-Paired Siamese PyTorch Architectures (GroupNorm + FiLM).
 
-Models (~200k–400k params for waveform models, ~29k params for tabular baseline):
-  - `TabularContextMLP`: 3-layer MLP (input_dim -> 128 -> 128 -> 64 -> 6) with LayerNorm,
-    SiLU, Dropout(0.2), using scalar context features only.
-  - `ResNet1DFiLM`: Compact 1D ResNet (stem 2->32 + 4 stages [32, 64, 96, 128],
-    kernels [7, 7, 5, 5], BatchNorm1d, SiLU, Dropout1d(0.1), Global Avg+Max pooling -> 256)
-    with FiLM conditioning initialized to exact identity (gamma=1, beta=0), plus optional
-    `fusion_mode="concat"` late-fusion ablation.
+Models:
+  - `TabularContextMLP`: 3-layer MLP (`2*input_dim -> 128 -> 128 -> 64 -> 6`) with
+    LayerNorm, SiLU, Dropout(0.25) taking `[ctx_t, ctx_t - ctx_0]` (calibration-delta parity).
+  - `ResNet1DFiLM`: Siamese calibration-paired 1D ResNet using `GroupNorm(8, C)` across
+    stem, residual blocks, and shortcuts:
+      * Shared `encode(wf, ctx)` runs stem (2->32) + 4 residual stages [32, 64, 96, 128]
+        with optional FiLM conv modulation (zero-init exact identity: gamma=1, beta=0)
+        + Global Avg/Max pooling -> 256-dim waveform embedding + 64-dim context embedding.
+      * Training (`wf_0` shape `(B, 2, L)`): single fused forward pass over `[wf_t; wf_0]`.
+      * Eval (`wf_0` shape `(B, 3, 2, L)`): encodes all 3 calibration windows and averages.
+      * Prediction head takes `[emb_t, emb_0, emb_t - emb_0, ctx_emb_t, ctx_emb_t - ctx_emb_0]`
+        (896 dims) identically for both `fusion_mode="film"` and `fusion_mode="concat"`,
+        so `fusion_mode="concat"` cleanly ablates FiLM conv modulation alone.
 
 All models output `(mu, log_var)` each of shape `(B, 3)` for `[delta_map, delta_sbp, delta_dbp]`,
-with `log_var` clamped to `[log_var_min, log_var_max]`.
+with `log_var` clamped to `[log_var_min, log_var_max]` (`[-4.0, 7.5]`).
 """
 
 from __future__ import annotations
@@ -26,13 +32,13 @@ def count_trainable_parameters(model: nn.Module) -> int:
 
 
 class TabularContextMLP(nn.Module):
-    """3-layer tabular baseline MLP taking scalar context features only (no waveforms)."""
+    """3-layer tabular baseline MLP taking calibration-paired `[ctx_t, ctx_t - ctx_0]`."""
 
     def __init__(
         self,
         input_dim: int,
         hidden_dims: Sequence[int] = (128, 128, 64),
-        dropout: float = 0.2,
+        dropout: float = 0.25,
         output_targets: int = 3,
         log_var_min: float = -4.0,
         log_var_max: float = 7.5,
@@ -43,13 +49,14 @@ class TabularContextMLP(nn.Module):
             raise ValueError(f"Expected 3 hidden dims for TabularContextMLP, got {hidden_dims}")
 
         self.input_dim = int(input_dim)
+        self.effective_in_dim = 2 * self.input_dim
         self.output_targets = int(output_targets)
         self.log_var_min = float(log_var_min)
         self.log_var_max = float(log_var_max)
 
         h1, h2, h3 = (int(d) for d in hidden_dims)
         self.net = nn.Sequential(
-            nn.Linear(self.input_dim, h1),
+            nn.Linear(self.effective_in_dim, h1),
             nn.LayerNorm(h1),
             nn.SiLU(),
             nn.Dropout(dropout),
@@ -66,17 +73,26 @@ class TabularContextMLP(nn.Module):
 
         n_params = count_trainable_parameters(self)
         if verbose:
-            print(f"[TabularContextMLP | input_dim={self.input_dim}] Trainable parameters: {n_params:,}")
+            print(
+                f"[TabularContextMLP | input_dim={self.input_dim} (paired={self.effective_in_dim})] "
+                f"Trainable parameters: {n_params:,}"
+            )
 
-    def forward(self, context: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        out = self.net(context)
+    def forward(
+        self,
+        ctx_t: torch.Tensor,
+        ctx_0: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        delta_ctx = torch.zeros_like(ctx_t) if ctx_0 is None else (ctx_t - ctx_0)
+        x = torch.cat([ctx_t, delta_ctx], dim=-1)
+        out = self.net(x)
         mu = out[:, : self.output_targets]
         log_var = torch.clamp(out[:, self.output_targets :], min=self.log_var_min, max=self.log_var_max)
         return mu, log_var
 
 
 class ResBlock1D(nn.Module):
-    """1D Residual block with optional FiLM modulation applied after BatchNorm."""
+    """1D Residual block with GroupNorm(8, C) and optional FiLM modulation after GroupNorm."""
 
     def __init__(
         self,
@@ -84,9 +100,12 @@ class ResBlock1D(nn.Module):
         out_channels: int,
         kernel_size: int = 5,
         stride: int = 1,
-        dropout: float = 0.1,
+        dropout: float = 0.25,
+        gn_groups: int = 8,
     ) -> None:
         super().__init__()
+        if out_channels % gn_groups != 0:
+            raise ValueError(f"out_channels ({out_channels}) must be divisible by gn_groups ({gn_groups}).")
         padding = kernel_size // 2
         self.conv1 = nn.Conv1d(
             in_channels,
@@ -96,7 +115,7 @@ class ResBlock1D(nn.Module):
             padding=padding,
             bias=False,
         )
-        self.bn1 = nn.BatchNorm1d(out_channels)
+        self.gn1 = nn.GroupNorm(gn_groups, out_channels)
         self.act = nn.SiLU()
         self.drop = nn.Dropout1d(dropout) if dropout > 0.0 else nn.Identity()
 
@@ -108,12 +127,12 @@ class ResBlock1D(nn.Module):
             padding=padding,
             bias=False,
         )
-        self.bn2 = nn.BatchNorm1d(out_channels)
+        self.gn2 = nn.GroupNorm(gn_groups, out_channels)
 
         if stride != 1 or in_channels != out_channels:
             self.shortcut = nn.Sequential(
                 nn.Conv1d(in_channels, out_channels, kernel_size=1, stride=stride, bias=False),
-                nn.BatchNorm1d(out_channels),
+                nn.GroupNorm(gn_groups, out_channels),
             )
         else:
             self.shortcut = nn.Identity()
@@ -126,12 +145,12 @@ class ResBlock1D(nn.Module):
     ) -> torch.Tensor:
         identity = self.shortcut(x)
 
-        h = self.bn1(self.conv1(x))
+        h = self.gn1(self.conv1(x))
         if gamma is not None and beta is not None:
             h = gamma * h + beta
         h = self.drop(self.act(h))
 
-        h = self.bn2(self.conv2(h))
+        h = self.gn2(self.conv2(h))
         if gamma is not None and beta is not None:
             h = gamma * h + beta
 
@@ -174,8 +193,7 @@ class FiLMGenerator(nn.Module):
     def encode_context(self, context: torch.Tensor) -> torch.Tensor:
         return self.encoder(context)
 
-    def forward(self, context: torch.Tensor) -> list[tuple[torch.Tensor, torch.Tensor]]:
-        emb = self.encoder(context)
+    def project_from_embedding(self, emb: torch.Tensor) -> list[tuple[torch.Tensor, torch.Tensor]]:
         raw = self.to_film(emb)
         params: list[tuple[torch.Tensor, torch.Tensor]] = []
         offset = 0
@@ -188,9 +206,13 @@ class FiLMGenerator(nn.Module):
             offset += 2 * ch
         return params
 
+    def forward(self, context: torch.Tensor) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        emb = self.encode_context(context)
+        return self.project_from_embedding(emb)
+
 
 class ResNet1DFiLM(nn.Module):
-    """Compact 1D ResNet with FiLM (or late-concat) context conditioning for [ECG, PPG] windows."""
+    """Siamese calibration-paired 1D ResNet with GroupNorm(8, C) and FiLM / late-concat fusion."""
 
     def __init__(
         self,
@@ -201,10 +223,11 @@ class ResNet1DFiLM(nn.Module):
         stem_channels: int = 32,
         stage_channels: Sequence[int] = (32, 64, 96, 128),
         stage_kernels: Sequence[int] = (7, 7, 5, 5),
-        dropout: float = 0.1,
+        gn_groups: int = 8,
+        dropout: float = 0.25,
         film_hidden: int = 64,
         head_hidden: int = 128,
-        head_dropout: float = 0.2,
+        head_dropout: float = 0.35,
         output_targets: int = 3,
         log_var_min: float = -4.0,
         log_var_max: float = 7.5,
@@ -217,19 +240,22 @@ class ResNet1DFiLM(nn.Module):
             raise ValueError(f"Unsupported fusion_mode '{fusion_mode}'. Use 'film' or 'concat'.")
         if len(stage_channels) != 4 or len(stage_kernels) != 4:
             raise ValueError("Expected 4 residual stages for ResNet1DFiLM.")
+        if stem_channels % gn_groups != 0:
+            raise ValueError(f"stem_channels ({stem_channels}) must be divisible by gn_groups ({gn_groups}).")
 
         self.cond_dim = int(cond_dim)
         self.model_type = model_type
         self.fusion_mode = fusion_mode
         self.stage_channels = [int(c) for c in stage_channels]
+        self.film_hidden = int(film_hidden)
         self.output_targets = int(output_targets)
         self.log_var_min = float(log_var_min)
         self.log_var_max = float(log_var_max)
 
-        # Stem: 2 -> 32, stride 2 + MaxPool stride 2 (1250 -> 313)
+        # Stem: 2 -> 32, stride 2 + MaxPool stride 2 (1000 -> 250)
         self.stem = nn.Sequential(
             nn.Conv1d(in_channels, stem_channels, kernel_size=7, stride=2, padding=3, bias=False),
-            nn.BatchNorm1d(stem_channels),
+            nn.GroupNorm(gn_groups, stem_channels),
             nn.SiLU(),
             nn.MaxPool1d(kernel_size=3, stride=2, padding=1),
         )
@@ -246,31 +272,34 @@ class ResNet1DFiLM(nn.Module):
                     kernel_size=int(k),
                     stride=s,
                     dropout=dropout,
+                    gn_groups=gn_groups,
                 )
             )
             prev_ch = int(out_ch)
         self.stages = nn.ModuleList(stages)
 
-        # Context conditioning module
+        # Context encoder (shared design across FiLM and late-concat ablation)
         if self.fusion_mode == "film":
             self.film = FiLMGenerator(
                 cond_dim=self.cond_dim,
                 stage_channels=self.stage_channels,
-                hidden_dim=film_hidden,
+                hidden_dim=self.film_hidden,
             )
             self.context_encoder = None
-            head_in_dim = 2 * self.stage_channels[-1]  # 256 (AvgPool + MaxPool)
         else:
             self.film = None
             self.context_encoder = nn.Sequential(
-                nn.Linear(self.cond_dim, film_hidden),
-                nn.LayerNorm(film_hidden),
+                nn.Linear(self.cond_dim, self.film_hidden),
+                nn.LayerNorm(self.film_hidden),
                 nn.SiLU(),
-                nn.Linear(film_hidden, film_hidden),
-                nn.LayerNorm(film_hidden),
+                nn.Linear(self.film_hidden, self.film_hidden),
+                nn.LayerNorm(self.film_hidden),
                 nn.SiLU(),
             )
-            head_in_dim = 2 * self.stage_channels[-1] + int(film_hidden)  # 256 + 64 = 320
+
+        # Head input: [emb_t (256), emb_0 (256), emb_t - emb_0 (256), ctx_emb_t (64), ctx_emb_t - ctx_emb_0 (64)]
+        wf_emb_dim = 2 * self.stage_channels[-1]  # 256 (Global Avg + Max pooling)
+        head_in_dim = 3 * wf_emb_dim + 2 * self.film_hidden  # 768 + 128 = 896
 
         self.head = nn.Sequential(
             nn.Linear(head_in_dim, head_hidden),
@@ -283,7 +312,7 @@ class ResNet1DFiLM(nn.Module):
         n_params = count_trainable_parameters(self)
         if verbose:
             print(
-                f"[ResNet1DFiLM | type={self.model_type} | fusion={self.fusion_mode} | "
+                f"[ResNet1DFiLM v2 | type={self.model_type} | fusion={self.fusion_mode} | "
                 f"cond_dim={self.cond_dim}] Trainable parameters: {n_params:,}"
             )
 
@@ -293,28 +322,60 @@ class ResNet1DFiLM(nn.Module):
             raise RuntimeError("get_film_params() is only available when fusion_mode='film'.")
         return self.film(context)
 
-    def forward(
+    def encode(
         self,
         waveform: torch.Tensor,
         context: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Encode (waveform, context) into (wf_emb [N, 256], ctx_emb [N, 64])."""
         h = self.stem(waveform)
-
         if self.fusion_mode == "film":
             assert self.film is not None
-            film_params = self.film(context)
+            ctx_emb = self.film.encode_context(context)
+            film_params = self.film.project_from_embedding(ctx_emb)
             for stage, (gamma, beta) in zip(self.stages, film_params):
                 h = stage(h, gamma=gamma, beta=beta)
-            pooled = torch.cat([h.mean(dim=-1), h.amax(dim=-1)], dim=-1)
         else:
             assert self.context_encoder is not None
+            ctx_emb = self.context_encoder(context)
             for stage in self.stages:
                 h = stage(h)
-            wf_emb = torch.cat([h.mean(dim=-1), h.amax(dim=-1)], dim=-1)
-            ctx_emb = self.context_encoder(context)
-            pooled = torch.cat([wf_emb, ctx_emb], dim=-1)
 
-        out = self.head(pooled)
+        wf_emb = torch.cat([h.mean(dim=-1), h.amax(dim=-1)], dim=-1)
+        return wf_emb, ctx_emb
+
+    def forward(
+        self,
+        wf_t: torch.Tensor,
+        wf_0: torch.Tensor,
+        ctx_t: torch.Tensor,
+        ctx_0: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if wf_0.ndim == 3:
+            # Training path: single fused forward pass over [wf_t; wf_0] of shape (2B, 2, L)
+            bsz = wf_t.shape[0]
+            wf_cat = torch.cat([wf_t, wf_0], dim=0)
+            ctx_cat = torch.cat([ctx_t, ctx_0], dim=0)
+            emb_cat, ctx_emb_cat = self.encode(wf_cat, ctx_cat)
+            emb_t, emb_0 = emb_cat[:bsz], emb_cat[bsz:]
+            ctx_emb_t, ctx_emb_0 = ctx_emb_cat[:bsz], ctx_emb_cat[bsz:]
+        elif wf_0.ndim == 4:
+            # Eval path: wf_0 has shape (B, K, 2, L) (K=3 calibration windows) -> average embeddings
+            bsz, k_cal, ch, length = wf_0.shape
+            emb_t, ctx_emb_t = self.encode(wf_t, ctx_t)
+            wf_0_flat = wf_0.reshape(bsz * k_cal, ch, length)
+            ctx_0_rep = ctx_0.unsqueeze(1).expand(bsz, k_cal, -1).reshape(bsz * k_cal, -1)
+            emb_0_flat, ctx_emb_0_flat = self.encode(wf_0_flat, ctx_0_rep)
+            emb_0 = emb_0_flat.reshape(bsz, k_cal, -1).mean(dim=1)
+            ctx_emb_0 = ctx_emb_0_flat.reshape(bsz, k_cal, -1).mean(dim=1)
+        else:
+            raise ValueError(f"Expected wf_0 to have 3 or 4 dims, got shape {tuple(wf_0.shape)}")
+
+        head_in = torch.cat(
+            [emb_t, emb_0, emb_t - emb_0, ctx_emb_t, ctx_emb_t - ctx_emb_0],
+            dim=-1,
+        )
+        out = self.head(head_in)
         mu = out[:, : self.output_targets]
         log_var = torch.clamp(out[:, self.output_targets :], min=self.log_var_min, max=self.log_var_max)
         return mu, log_var
@@ -327,7 +388,7 @@ def build_model(
     fusion_mode_override: str | None = None,
     verbose: bool = True,
 ) -> nn.Module:
-    """Instantiate a Phase 3 model by name from config."""
+    """Instantiate a Phase 3 v2 model by name from config."""
     cfg = dict(model_config or {})
     log_var_min = float(cfg.get("log_var_min", -4.0))
     log_var_max = float(cfg.get("log_var_max", 7.5))
@@ -337,7 +398,7 @@ def build_model(
         return TabularContextMLP(
             input_dim=cond_dim,
             hidden_dims=mlp_cfg.get("hidden_dims", (128, 128, 64)),
-            dropout=float(mlp_cfg.get("dropout", 0.2)),
+            dropout=float(mlp_cfg.get("dropout", 0.25)),
             log_var_min=log_var_min,
             log_var_max=log_var_max,
             verbose=verbose,
@@ -353,10 +414,11 @@ def build_model(
             stem_channels=int(res_cfg.get("stem_channels", 32)),
             stage_channels=res_cfg.get("stage_channels", (32, 64, 96, 128)),
             stage_kernels=res_cfg.get("stage_kernels", (7, 7, 5, 5)),
-            dropout=float(res_cfg.get("dropout", 0.1)),
+            gn_groups=int(res_cfg.get("gn_groups", 8)),
+            dropout=float(res_cfg.get("dropout", 0.25)),
             film_hidden=int(res_cfg.get("film_hidden", 64)),
             head_hidden=int(res_cfg.get("head_hidden", 128)),
-            head_dropout=float(res_cfg.get("head_dropout", 0.2)),
+            head_dropout=float(res_cfg.get("head_dropout", 0.35)),
             log_var_min=log_var_min,
             log_var_max=log_var_max,
             verbose=verbose,
