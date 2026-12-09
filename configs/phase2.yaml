@@ -1,0 +1,130 @@
+# Phase 2 Configuration: Full Cohort Caching, Automated 10s SQI,
+# KVO-Filtered Drug Features, Calibration Targets & Leak-Free 5-Fold CV
+
+vitaldb_urls:
+  cases: "https://api.vitaldb.net/cases"
+  trks: "https://api.vitaldb.net/trks"
+
+paths:
+  cases_csv: "data/meta/cases.csv"
+  trks_csv: "data/meta/trks.csv"
+  pilot_shards_dir: "data/pilot_shards"
+  cohort_shards_dir: "data/cohort_shards"
+  processed_dir: "data/processed"
+  processed_shards_dir: "data/processed/cases"
+  windows_index_parquet: "data/processed/windows_index.parquet"
+  cache_report_json: "artifacts/phase2_cache_report.json"
+  sqi_report_json: "artifacts/phase2_sqi_report.json"
+
+tracks:
+  core:
+    ecg: "SNUADC/ECG_II"
+    pleth: "SNUADC/PLETH"
+    art: "SNUADC/ART"
+  nibp_prefix: "Solar8000/NIBP_"
+  # Verified Phase 1 Orchestra vasopressor rate tracks (mL/hr)
+  vasopressor_rate_tracks:
+    - "Orchestra/PHEN_RATE"
+    - "Orchestra/NEPI_RATE"
+    - "Orchestra/DOPA_RATE"
+    - "Orchestra/EPI_RATE"
+    - "Orchestra/VASO_RATE"
+    - "Orchestra/DOBU_RATE"
+  # Used for control exclusion & full track caching
+  vasopressor_keywords:
+    - "NEPI"
+    - "PHEN"
+    - "EPI"
+    - "VASO"
+    - "DOPA"
+    - "DOBU"
+  vasodilator_exclude_keywords:
+    - "NTG"
+    - "NPS"
+    - "MRN"
+    - "DTZ"
+  audit_drug_keywords:
+    - "NEPI"
+    - "PHEN"
+    - "EPI"
+    - "VASO"
+    - "DOPA"
+    - "DOBU"
+    - "PPF"
+    - "RFTN"
+    - "NTG"
+    - "NPS"
+    - "MRN"
+    - "DTZ"
+    - "Orchestra/"
+    - "Fresenius/"
+  anaesthetic_ce_tracks:
+    ppf:
+      - "Orchestra/PPF20_CE"
+    rftn:
+      - "Orchestra/RFTN20_CE"
+      - "Orchestra/RFTN50_CE"
+  nibp_map_track: "Solar8000/NIBP_MBP"
+
+signal:
+  native_fs_hz: 500
+  target_fs_hz: 125
+  lowrate_fs_hz: 1
+  antialias_method: "butter_sosfiltfilt"
+  butter_order: 8
+  butter_cutoff_hz: 50.0
+  window_sec: 10
+
+cohort:
+  seed: 42
+  n_control_cases: 370
+  min_valid_core_waveform_seconds: 60.0
+  progress_every_n: 10
+
+sqi:
+  window_sec: 10
+  # (b) Flatline minimum standard deviation thresholds
+  ecg_min_std: 0.01
+  ppg_min_std: 0.05
+  art_min_std: 2.0
+  # (c) Physiological ART range bounds (mmHg)
+  art_map_min_mmhg: 35.0
+  art_map_max_mmhg: 180.0
+  art_sbp_min_mmhg: 50.0
+  art_sbp_max_mmhg: 240.0
+  art_dbp_min_mmhg: 20.0
+  art_dbp_max_mmhg: 140.0
+  # (d) Damped ART pulse pressure threshold (p98 - p02, mmHg)
+  art_min_pulse_pressure_mmhg: 15.0
+  # (e) Spike / diathermy thresholds
+  art_max_diff_per_sample_mmhg: 35.0
+  ecg_max_abs_zscore: 20.0
+  ecg_max_clipped_fraction: 0.05
+  # (f) PPG quality thresholds (conservative to preserve vasoconstricted pulsatile PPG)
+  ppg_min_amplitude: 0.2
+  ppg_min_autocorr: 0.25
+  ppg_hr_lag_min_sec: 0.30   # 200 bpm
+  ppg_hr_lag_max_sec: 2.00   # 30 bpm
+  ppg_hp_cutoff_hz: 0.40
+
+features:
+  max_drug_ffill_gap_sec: 10
+  kvo_threshold_ml_hr: 1.0
+  vaso_active_lookback_sec: 60
+  rolling_short_sec: 300     # 5 minutes
+  rolling_long_sec: 900      # 15 minutes
+  vasopressor_agents:
+    - "NEPI"
+    - "PHEN"
+    - "DOPA"
+    - "EPI"
+    - "VASO"
+    - "DOBU"
+  min_clean_windows_per_case: 20
+  calibration_n_windows: 3
+  nibp_cal_max_offset_sec: 900  # +/- 15 minutes
+
+cv:
+  n_splits: 5
+  active_vaso_min_seconds: 300
+  seed: 42
